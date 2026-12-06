@@ -1,3 +1,4 @@
+drop.html
 engine.js
 icons/icon-16.png
 icons/icon-32.png

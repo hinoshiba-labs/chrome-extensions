@@ -80,3 +80,8 @@ button[aria-disabled="true"] { cursor: wait; opacity: .6; }
   .tab-row { grid-template-columns: minmax(0, 1fr); gap: 5px; }
   .toggle-keep { justify-self: start; margin-top: 3px; }
 }
+
+.drop-guide main { max-width: 34rem; margin: clamp(32px, 12vh, 128px) auto 32px; padding: 0 24px; }
+.drop-guide h1 { font-size: clamp(24px, 4vw, 32px); line-height: 1.4; }
+.drop-guide p { margin-top: 14px; color: var(--quiet); font-size: 16px; line-height: 1.8; }
+.drop-guide b { color: var(--green); white-space: nowrap; }

@@ -63,6 +63,14 @@ function validRow(row) {
     Number.isSafeInteger(row.startedAt) && row.startedAt > 0;
 }
 
+async function snapshot(api) {
+  const [tabs, groupList] = await Promise.all([
+    api.tabs.query({windowType: 'normal'}), api.tabGroups.query({})
+  ]);
+  const groups = new Map(groupList.map(group => [group.id, group]));
+  return {tabs: tabs.filter(tab => !tab.incognito), groups};
+}
+
 export function createEngine(api, now = () => Date.now()) {
   async function load() {
     const [local, session] = await Promise.all([
@@ -104,16 +112,8 @@ export function createEngine(api, now = () => Date.now()) {
     await api.storage.local.set({shelf: state});
   }
 
-  async function snapshot() {
-    const [tabs, groupList] = await Promise.all([
-      api.tabs.query({windowType: 'normal'}), api.tabGroups.query({})
-    ]);
-    const groups = new Map(groupList.map(group => [group.id, group]));
-    return {tabs: tabs.filter(tab => !tab.incognito), groups};
-  }
-
   async function refresh(state) {
-    const [view, {shelfBirths = {}}] = await Promise.all([snapshot(), api.storage.session.get('shelfBirths')]);
+    const [view, {shelfBirths = {}}] = await Promise.all([snapshot(api), api.storage.session.get('shelfBirths')]);
     const births = {};
     const recorded = new Map(state.live.map(row => [row.tabId, row]));
     const refreshed = await Promise.all(view.tabs.map(async tab => {
@@ -211,8 +211,9 @@ export function createEngine(api, now = () => Date.now()) {
     state.previous = state.previous.filter(row => row.url);
     await save(state);
 
-    const target = view.tabs.find(tab => view.groups.get(tab.groupId)?.title === KEEP_TITLE &&
-      !view.groups.get(tab.groupId).shared) || view.tabs[0];
+    const kept = view.tabs.filter(tab => view.groups.get(tab.groupId)?.title === KEEP_TITLE &&
+      view.groups.get(tab.groupId).shared === false);
+    const target = kept.find(tab => isManaged(tab, view.groups)) || kept[0] || view.tabs[0];
     for (const row of [...state.previous]) {
       // Journal the created ID before grouping. A retry can finish an interrupted operation.
       let tab;
@@ -300,7 +301,9 @@ export function createEngine(api, now = () => Date.now()) {
 
   async function details(state, view) {
     const records = new Map(state.live.map(row => [row.tabId, row]));
-    const tabs = await Promise.all(view.tabs.map(async tab => {
+    const guideUrl = api.runtime.getURL('drop.html');
+    const visible = view.tabs.filter(tab => (tab.pendingUrl || tab.url) !== guideUrl);
+    const tabs = await Promise.all(visible.map(async tab => {
       const record = records.get(tab.id);
       const excluded = exclusion(tab, view.groups);
       const canMove = !excluded && Boolean(record);
@@ -404,4 +407,136 @@ export function createEngine(api, now = () => Date.now()) {
   }
 
   return {run};
+}
+
+// Native tab groups disappear with their last member. Maintain a landing tab
+// only where an open, private Keep group would otherwise be missing.
+export function createDropTargets(api, now = () => Date.now()) {
+  const guideUrl = api.runtime.getURL('drop.html');
+  const pausedUntil = new Map();
+
+  const isGuide = tab => (tab.pendingUrl || tab.url) === guideUrl;
+  const isKeep = group => group?.title === KEEP_TITLE && group.shared === false;
+  const canRemove = tab => tab.url === guideUrl && !tab.pendingUrl && !tab.incognito &&
+    !tab.active && !tab.highlighted && !tab.pinned && !tab.audible;
+  const pause = (windowId, duration) => pausedUntil.set(windowId, now() + duration);
+  const paused = windowId => now() < (pausedUntil.get(windowId) ?? 0);
+
+  async function maintainWindow(windowId, tabs, groups, owners, persist) {
+    const keeps = tabs.filter(tab => isKeep(groups.get(tab.groupId)));
+    if (keeps.length) {
+      // Prefer real pages or previously restored guides over newly allocated
+      // guides. An unrecognized exact guide is usable, but never auto-closed.
+      const guides = keeps.filter(isGuide);
+      for (const guide of guides) {
+        if (!owners[guide.id]?.grouping) continue;
+        if (owners[guide.id].borrowed) delete owners[guide.id];
+        else owners[guide.id] = {windowId, groupId: guide.groupId};
+        await persist();
+      }
+      const owned = tab => Boolean(owners[tab.id]) && !owners[tab.id].borrowed;
+      const survivor = keeps.find(tab => isManaged(tab, groups)) ||
+        guides.find(tab => !owned(tab) || !canRemove(tab)) || guides[0];
+      // Chrome can finish restoring its native group between guide allocation
+      // and grouping. Only a journaled, unfinished allocation can be tidied loose.
+      const loose = tabs.filter(tab => tab.groupId === -1 && isGuide(tab) && owners[tab.id] &&
+        owners[tab.id].groupId === undefined);
+      if (!survivor) return;
+      for (const guide of [...guides, ...loose]) {
+        if (guide.id === survivor.id || !owned(guide) || !canRemove(guide)) continue;
+        const other = await api.tabs.get(survivor.id);
+        if (other.windowId !== windowId || other.groupId === -1 ||
+            !isKeep(await api.tabGroups.get(other.groupId))) continue;
+        if (guide.groupId !== -1 && !isKeep(await api.tabGroups.get(guide.groupId))) continue;
+        const current = await api.tabs.get(guide.id);
+        if (current.windowId === windowId && current.groupId === guide.groupId && canRemove(current)) {
+          await api.tabs.remove(current.id);
+          delete owners[current.id];
+          await persist();
+        }
+      }
+      return;
+    }
+
+    // Complete a naming operation interrupted by Chrome dragging a tab or by
+    // service-worker suspension. A user-renamed group is never reclaimed.
+    const naming = tabs.find(tab => owners[tab.id]?.grouping && isGuide(tab) && tab.groupId !== -1 &&
+      groups.get(tab.groupId)?.shared === false && !groups.get(tab.groupId).title &&
+      !tabs.some(other => other.id !== tab.id && other.groupId === tab.groupId));
+    let guide = naming || tabs.find(tab => isGuide(tab) && tab.groupId === -1 && !tab.pinned &&
+      (owners[tab.id] || (tab.url === guideUrl && !tab.pendingUrl && !tab.active && !tab.highlighted)));
+    if (!guide && !tabs.some(tab => !isGuide(tab))) return;
+    if (!guide) {
+      // Recheck existence before allocating. Supplying the window ID avoids
+      // ever implicitly creating a browser window during shutdown.
+      const current = await api.tabs.query({windowId, windowType: 'normal'});
+      if (paused(windowId) || !current.some(tab => !tab.incognito && !isGuide(tab))) return;
+      if ((await api.tabGroups.query({windowId})).some(isKeep)) return;
+      const index = current.filter(tab => tab.pinned).length;
+      guide = await api.tabs.create({windowId, active: false, index, url: guideUrl});
+      owners[guide.id] = {windowId};
+      await persist();
+    }
+
+    const current = await api.tabs.get(guide.id);
+    if (paused(windowId) || current.windowId !== windowId || current.pinned || current.incognito ||
+        !isGuide(current) || current.groupId !== guide.groupId) return;
+    let groupId = current.groupId;
+    if (groupId === -1) {
+      if ((await api.tabGroups.query({windowId})).some(isKeep)) return;
+      // Journal before grouping, so a suspended worker can resume only on the
+      // same guide, alone in a private untitled group. Borrowing never confers
+      // permission to remove a user-opened or previously restored guide.
+      const previous = owners[current.id];
+      owners[current.id] = {windowId, grouping: true, borrowed: !previous || previous.borrowed === true};
+      await persist();
+      groupId = await api.tabs.group({tabIds: [current.id], createProperties: {windowId}});
+    } else if (naming?.id !== current.id) {
+      return;
+    }
+    const group = await api.tabGroups.get(groupId);
+    const members = await api.tabs.query({windowId, windowType: 'normal', groupId});
+    if (group.windowId !== windowId || group.shared !== false || group.title ||
+        members.length !== 1 || members[0].id !== current.id || !isGuide(members[0])) return;
+    await api.tabGroups.update(groupId, {title: KEEP_TITLE, color: 'green'});
+    if (owners[current.id].borrowed) delete owners[current.id];
+    else owners[current.id] = {windowId, groupId};
+    await persist();
+  }
+
+  async function reconcile() {
+    const [{tabs, groups}, stored] = await Promise.all([snapshot(api), api.storage.session.get('shelfGuides')]);
+    const owners = stored.shelfGuides ?? {};
+    const persist = () => api.storage.session.set({shelfGuides: owners});
+    const byWindow = new Map();
+    const byId = new Map();
+    for (const tab of tabs) {
+      if (!byWindow.has(tab.windowId)) byWindow.set(tab.windowId, []);
+      byWindow.get(tab.windowId).push(tab);
+      byId.set(String(tab.id), tab);
+    }
+    let changed = false;
+    for (const id of Object.keys(owners)) {
+      const tab = byId.get(id);
+      if (tab && isGuide(tab) && tab.windowId === owners[id].windowId) continue;
+      delete owners[id];
+      changed = true;
+    }
+    if (changed) await persist();
+    for (const [windowId, until] of pausedUntil) {
+      if (until <= now()) pausedUntil.delete(windowId);
+    }
+    for (const [windowId, members] of byWindow) {
+      if (paused(windowId)) continue;
+      try {
+        await maintainWindow(windowId, members, groups, owners, persist);
+      } catch {
+        // A closing window or a drag can temporarily reject tab mutations.
+        // Suppress retries from events generated by our own partial operation.
+        pause(windowId, 1500);
+      }
+    }
+  }
+
+  return {reconcile, windowClosing(windowId) { pause(windowId, STARTUP_GRACE); }};
 }

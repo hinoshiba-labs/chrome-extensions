@@ -150,6 +150,9 @@ async function checkTabStrip(worker, vertical) {
     const tree = await until(() => page(`Array.from(document.querySelectorAll('pre'))
       .find(entry => entry.textContent.includes('class_name=BrowserRootView'))?.textContent`), "native window tree");
     const nodes = tree.split(/\bid=\d+ /);
+    const keepHeader = nodes.find(node => /class_name=\w*Group\w* name=/.test(node) &&
+      node.includes("Tab Shelf · Keep") && !node.includes("INVISIBLE"));
+    assert.ok(keepHeader, "visible native Keep group header");
     for (const [name, expected] of [["Horizontal", !vertical], ["Vertical", vertical]]) {
       const region = nodes.find(node => node.includes("class_name=" + name + "TabStripRegionView"));
       assert.ok(region, "native " + name + " tab strip region");
@@ -182,6 +185,42 @@ async function diagnosticRow(details, id) {
   const status = await message(details, { type: "details" });
   assert.equal(status.ok, true);
   return status.tabs.find(tab => tab.id === id);
+}
+
+// Chrome removes groups with zero members. The extension's guide keeps the native drop target alive.
+async function emptyDropTarget(worker, windowId) {
+  return until(() => worker(`(async () => {
+    const groups = await chrome.tabGroups.query({windowId: ${windowId}, title: 'Tab Shelf · Keep'});
+    if (groups.length !== 1 || groups[0].shared) return null;
+    const tabs = await chrome.tabs.query({groupId: groups[0].id});
+    const guide = tabs[0];
+    if (tabs.length !== 1 || guide.active || guide.url !== chrome.runtime.getURL('drop.html')) return null;
+    if (guide.status !== 'complete' || !guide.title.includes('ドラッグ')) return null;
+    return {groupId: groups[0].id, guideId: guide.id, windowId: guide.windowId};
+  })()`), "inactive guide in an empty native Keep group for window " + windowId);
+}
+
+async function moveThroughEmptyGroup(worker, details, tabId, target) {
+  assert.equal(await diagnosticRow(details, target.guideId), undefined, "guide excluded from diagnostics");
+  const original = await diagnosticRow(details, tabId);
+  assert.equal(original.current, "temporary");
+  await worker("chrome.tabs.group(" + JSON.stringify({groupId: target.groupId, tabIds: tabId}) + ")");
+  await until(async () => {
+    const tab = await diagnosticRow(details, tabId);
+    return tab.current === "keep" && tab.deadline === null;
+  }, "native move into an empty Keep group");
+  const releasedAt = Date.now();
+  await worker("chrome.tabs.ungroup(" + tabId + ")");
+  const released = await until(async () => {
+    const tab = await diagnosticRow(details, tabId);
+    return tab.current === "temporary" && tab;
+  }, "native move out of Keep");
+  const restartedAt = released.deadline - 3_600_000;
+  assert.ok(restartedAt >= releasedAt - 10 && restartedAt <= Date.now() + 10,
+    "a full one-hour lifetime starts on release");
+  assert.ok(released.deadline > original.deadline, "the original deadline was replaced");
+  const empty = await emptyDropTarget(worker, target.windowId);
+  assert.equal(await diagnosticRow(details, empty.guideId), undefined);
 }
 
 async function toggleBackgroundTab(worker, details, id, keep) {
@@ -221,9 +260,13 @@ async function matching(worker, path) {
 try {
   instance = launch();
   let worker = await connect();
+  const firstWindowId = await worker("chrome.windows.getLastFocused().then(window => window.id)");
+  const firstTarget = await emptyDropTarget(worker, firstWindowId);
   await checkTabStrip(worker, false);
   const saved = await createTab(worker, "/keep");
   const moved = await createTab(worker, "/moved", true);
+  // Exercise the native group-membership change produced by a drag, before opening any extension UI.
+  await worker("chrome.tabs.group(" + JSON.stringify({groupId: firstTarget.groupId, tabIds: moved}) + ")");
   const popup = await openPopup(worker);
   assert.equal(await popup("document.querySelector('#hours').valueAsNumber"), 8);
   await popup(`const hours = document.querySelector('#hours');
@@ -236,6 +279,9 @@ try {
     hours.dispatchEvent(new Event('input', {bubbles:true}));`);
   await until(async () => (await message(popup, {type: "getHours"})).hours === 1, "automatic duration save");
   const details = await openDetails(worker, popup);
+  assert.equal((await diagnosticRow(details, moved)).current, "keep");
+  await worker("chrome.tabs.ungroup(" + moved + ")");
+  await moveThroughEmptyGroup(worker, details, saved, await emptyDropTarget(worker, firstWindowId));
   await toggleBackgroundTab(worker, details, saved, true);
   await toggleBackgroundTab(worker, details, saved, false);
   assert.ok((await diagnosticRow(details, saved)).deadline >= Date.now() + 3_500_000);
@@ -243,10 +289,6 @@ try {
   const group = await worker("chrome.tabs.get(" + saved + ").then(t => t.groupId)");
   assert.equal(await worker("chrome.tabGroups.get(" + group + ").then(g => g.title)"), "Tab Shelf · Keep");
 
-  await worker("chrome.tabs.group(" + JSON.stringify({groupId: group, tabIds: moved}) + ")");
-  await until(async () => (await diagnosticRow(details, moved))?.current === "keep", "native move into Keep");
-  await worker("chrome.tabs.ungroup(" + moved + ")");
-  await until(async () => (await diagnosticRow(details, moved))?.current === "temporary", "native move out of Keep");
   await worker("chrome.tabs.update(" + moved + ", {active:true})");
   await createTab(worker, "/expired");
   await advanceAndSweep(worker, 7200000);
@@ -257,9 +299,10 @@ try {
   console.log("Passed: horizontal strip, toolbar popup, diagnostics actions, native groups and safe expiry.");
   // Leave only a blank window for Chrome to reopen. Keep must restore from the extension's own records.
   const windowId = await worker("chrome.tabs.get(" + saved + ").then(t => t.windowId)");
-  await worker("chrome.windows.create({url:'about:blank',focused:false})");
+  const blank = await worker("chrome.windows.create({url:'about:blank',focused:false})");
+  await emptyDropTarget(worker, blank.id);
   await worker("chrome.windows.remove(" + windowId + ")");
-  assert.equal((await matching(worker, "/keep")).length, 0);
+  await until(async () => !(await matching(worker, "/keep")).length, "native window teardown");
   const lastPage = await openExtensionPage(worker, "options.html");
   assert.equal((await message(lastPage, {type: "details"})).tabs.some(tab => tab.current === "keep"), false);
   await instance.close();
@@ -271,7 +314,6 @@ try {
   await writeFile(preferencesPath, JSON.stringify(preferences));
   instance = launch(["about:blank"]);
   worker = await connect();
-  await checkTabStrip(worker, true);
   const secondPopup = await openPopup(worker);
   assert.equal(await secondPopup("document.querySelector('#hours').valueAsNumber"), 1);
   const secondPage = await openDetails(worker, secondPopup);
@@ -281,10 +323,13 @@ try {
     return tabs.length === 1 && tabs[0].groupId >= 0 && tabs[0];
   }, "cold restoration into Keep", 140000);
   assert.equal(await worker("chrome.tabGroups.get(" + restored.groupId + ").then(g => g.title)"), "Tab Shelf · Keep");
-  await toggleBackgroundTab(worker, secondPage, restored.id, false);
-  await toggleBackgroundTab(worker, secondPage, restored.id, true);
-  console.log("Passed: vertical strip, retained settings, restored Keep and inactive tab controls.");
   await worker("Date.now = testClock");
+  await checkTabStrip(worker, true);
+  await toggleBackgroundTab(worker, secondPage, restored.id, false);
+  const verticalTarget = await emptyDropTarget(worker, restored.windowId);
+  await moveThroughEmptyGroup(worker, secondPage, restored.id, verticalTarget);
+  await toggleBackgroundTab(worker, secondPage, restored.id, true);
+  console.log("Passed: vertical strip, empty drop target, retained settings, restored Keep and inactive tab controls.");
   // Record a real open tab with a simulated creation time before the last quit.
   await worker("globalThis.testClock = Date.now; Date.now = () => testClock() - 7200000");
   const stale = await createTab(worker, "/expired-on-restart", true);

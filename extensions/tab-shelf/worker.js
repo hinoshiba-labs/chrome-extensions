@@ -1,12 +1,17 @@
-import {createEngine} from './engine.js';
+import {createDropTargets, createEngine} from './engine.js';
 
 const ALARM = 'tab-shelf-sweep';
 const engine = createEngine(chrome);
+const dropTargets = createDropTargets(chrome);
 let queue = Promise.resolve();
 let refreshQueued = false;
 
 function schedule(action) {
-  const result = queue.then(() => engine.run(action));
+  const result = queue.then(async () => {
+    const response = await engine.run(action);
+    if (action.type === 'sweep') await dropTargets.reconcile();
+    return response;
+  });
   queue = result.catch(() => console.warn('Tab Shelf could not complete a local update.'));
   return result;
 }
@@ -17,11 +22,14 @@ function refresh() {
   queue = queue.then(async () => {
     refreshQueued = false;
     await engine.run();
+    await dropTargets.reconcile();
   }).catch(() => console.warn('Tab Shelf could not refresh local tab state.'));
 }
 
 chrome.tabs.onCreated.addListener(refresh);
 chrome.tabs.onAttached.addListener(refresh);
+chrome.tabs.onActivated.addListener(refresh);
+chrome.tabs.onHighlighted.addListener(refresh);
 chrome.tabs.onUpdated.addListener((_id, changes) => {
   if (['groupId', 'url', 'pinned', 'status'].some(key => Object.hasOwn(changes, key))) refresh();
 });
@@ -29,7 +37,9 @@ chrome.tabGroups.onCreated.addListener(refresh);
 chrome.tabGroups.onUpdated.addListener(refresh);
 chrome.tabGroups.onRemoved.addListener(refresh);
 chrome.tabs.onRemoved.addListener((tabId, info) => {
+  if (info.isWindowClosing) dropTargets.windowClosing(info.windowId);
   schedule({type: 'removed', tabId, windowClosing: info.isWindowClosing});
+  if (!info.isWindowClosing) refresh();
 });
 chrome.tabs.onReplaced.addListener((addedId, removedId) => {
   schedule({type: 'replaced', addedId, removedId});
@@ -93,4 +103,5 @@ queue = queue.then(async () => {
   await chrome.storage.local.setAccessLevel({accessLevel: 'TRUSTED_CONTEXTS'});
   if (!await chrome.alarms.get(ALARM)) await chrome.alarms.create(ALARM, {periodInMinutes: 1});
   await engine.run({type: 'init'});
+  await dropTargets.reconcile();
 }).catch(() => console.warn('Tab Shelf could not initialize local tab management.'));

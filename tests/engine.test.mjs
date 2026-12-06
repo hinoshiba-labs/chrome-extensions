@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {createEngine, KEEP_TITLE} from '../extensions/tab-shelf/engine.js';
+import {createDropTargets, createEngine, KEEP_TITLE} from '../extensions/tab-shelf/engine.js';
 
 const HOUR = 3_600_000;
 const clone = structuredClone;
@@ -29,11 +29,13 @@ function fixture() {
     return group;
   };
   f.api = {
+    runtime: {getURL: path => 'chrome-extension://test/' + path},
     storage: {local: storage(), session: storage()},
     tabs: {
-      async query({active, windowType}) {
+      async query({active, windowType, groupId, windowId}) {
         assert.equal(windowType, 'normal');
-        return clone([...f.tabs.values()].filter(tab => !tab.popup && (!active || tab.active)));
+        return clone([...f.tabs.values()].filter(tab => !tab.popup && (!active || tab.active) &&
+          (windowId === undefined || tab.windowId === windowId) && (groupId === undefined || tab.groupId === groupId)));
       },
       async get(id) { return clone(f.tabs.get(id)); },
       async remove(id) { f.removed.push(id); f.tabs.delete(id); },
@@ -47,7 +49,9 @@ function fixture() {
       async ungroup(ids) { for (const id of ids) f.tabs.get(id).groupId = -1; }
     },
     tabGroups: {
-      async query() { return clone([...f.groups.values()]); },
+      async query({windowId}) {
+        return clone([...f.groups.values()].filter(group => windowId === undefined || group.windowId === windowId));
+      },
       async get(id) { return clone(f.groups.get(id)); },
       async update(id, changes) { return clone(Object.assign(f.groups.get(id), changes)); }
     }
@@ -397,7 +401,7 @@ for (const supportsNativeTabMenu of [true, false]) {
       onClicked: listeners(), removeAll: async () => menus.clear(),
       create(properties, callback) { menus.set(properties.id, clone(properties)); callback(); }
     };
-    for (const name of ['Created', 'Attached', 'Updated', 'Removed', 'Replaced']) api.tabs['on' + name] = listeners();
+    for (const name of ['Created', 'Attached', 'Activated', 'Highlighted', 'Updated', 'Removed', 'Replaced']) api.tabs['on' + name] = listeners();
     for (const name of ['Created', 'Updated', 'Removed']) api.tabGroups['on' + name] = listeners();
     globalThis.chrome = api;
     t.after(() => { delete globalThis.chrome; });
@@ -449,3 +453,178 @@ for (const supportsNativeTabMenu of [true, false]) {
     assert.equal(f.groups.get(shared.groupId).shared, true);
   });
 }
+
+function dropFixture() {
+  const f = fixture();
+  f.controller = () => createDropTargets(f.api, () => f.now);
+  f.target = f.controller();
+  f.guideUrl = f.api.runtime.getURL('drop.html');
+  f.guides = () => [...f.tabs.values()].filter(tab => tab.url === f.guideUrl);
+  f.cleanGroup = id => {
+    if (![...f.tabs.values()].some(tab => tab.groupId === id)) f.groups.delete(id);
+  };
+  f.nativeMove = (tab, groupId) => {
+    const old = tab.groupId;
+    tab.groupId = groupId;
+    f.cleanGroup(old);
+  };
+  const remove = f.api.tabs.remove;
+  f.api.tabs.remove = async id => {
+    const group = f.tabs.get(id).groupId;
+    await remove(id);
+    f.cleanGroup(group);
+  };
+  return f;
+}
+
+test('an empty drop target is created once after pinned tabs per regular window and hidden from diagnostics', async () => {
+  const f = dropFixture();
+  f.tab({pinned: true});
+  const ordinary = f.tab({active: true, groupId: f.group('Study').id});
+  f.tab({windowId: 2, active: true});
+  f.tab({windowId: 3, incognito: true});
+  f.tab({windowId: 4, popup: true});
+  await f.target.reconcile();
+  assert.deepEqual(f.guides().map(({windowId, index, active}) => [windowId, index, active]), [[1, 1, false], [2, 0, false]]);
+  for (const guide of f.guides()) assert.equal(f.groups.get(guide.groupId).title, KEEP_TITLE);
+  assert.equal(f.groups.get(ordinary.groupId).title, 'Study');
+  f.guides()[0].index = 3; // Respect a manual move of the group.
+  const ids = f.guides().map(tab => tab.id);
+  await f.controller().reconcile();
+  assert.deepEqual(f.guides().map(tab => tab.id), ids);
+  assert.equal(f.guides()[0].index, 3);
+  const {tabs} = await f.run({type: 'details'});
+  assert.ok(tabs.every(tab => !ids.includes(tab.id)));
+  assert.doesNotMatch(JSON.stringify(f.state()), /drop\.html/);
+});
+
+test('native drag removes the idle guide, and moving the final saved page out recreates the empty target only', async () => {
+  const f = dropFixture();
+  const tab = f.tab({url: 'https://example.test/drag'});
+  await f.target.reconcile();
+  const [guide] = f.guides();
+  f.nativeMove(tab, guide.groupId);
+  await f.run();
+  await f.target.reconcile();
+  assert.deepEqual(f.removed, [guide.id]);
+  assert.equal(f.state().live[0].url, tab.url);
+  f.now += 9 * HOUR;
+  f.nativeMove(tab, -1);
+  await f.run();
+  await f.target.reconcile();
+  assert.equal(f.guides().length, 1);
+  assert.equal(f.groups.get(f.guides()[0].groupId).title, KEEP_TITLE);
+  assert.equal((await f.detail(tab)).deadline, f.now + 8 * HOUR);
+  assert.doesNotMatch(JSON.stringify(f.state()), /example\.test|drop\.html/);
+  assert.equal([...f.tabs.values()].filter(t => t.url === tab.url).length, 1);
+});
+
+test('cleanup preserves an active, highlighted, redirected or unowned guide and user-renamed groups', async () => {
+  for (const change of ['active', 'highlighted', 'navigate', 'borrowed', 'rename']) {
+    const f = dropFixture();
+    const tab = f.tab();
+    await f.target.reconcile();
+    const [guide] = f.guides();
+    const original = guide.groupId;
+    f.nativeMove(tab, original);
+    if (change === 'active' || change === 'highlighted') guide[change] = true;
+    if (change === 'navigate') guide.pendingUrl = 'https://example.test/user-page';
+    if (change === 'borrowed') f.api.storage.session.values.shelfGuides[guide.id] =
+      {windowId: guide.windowId, grouping: true, borrowed: true};
+    if (change === 'rename') f.groups.get(original).title = 'My work';
+    await f.controller().reconcile();
+    assert.ok(f.tabs.has(guide.id), change);
+    assert.equal(guide.groupId, original);
+    if (change === 'rename') {
+      assert.equal(f.groups.get(original).title, 'My work');
+      assert.equal(tab.groupId, original);
+      assert.equal(f.guides().filter(t => f.groups.get(t.groupId).title === KEEP_TITLE).length, 1);
+    }
+  }
+});
+
+test('grouping interrupted before naming resumes on the same guide across service worker wake', async () => {
+  const f = dropFixture();
+  f.tab();
+  const rename = f.api.tabGroups.update;
+  f.api.tabGroups.update = async () => { throw new Error('Dragging'); };
+  await f.target.reconcile();
+  const [guide] = f.guides();
+  const firstGroup = guide.groupId;
+  assert.ok(f.api.storage.session.values.shelfGuides[guide.id].grouping);
+  assert.equal(f.groups.get(firstGroup).title, '');
+  await f.controller().reconcile();
+  assert.equal(f.guides().length, 1);
+  f.api.tabGroups.update = rename;
+  await f.controller().reconcile();
+  assert.equal(f.groups.get(firstGroup).title, KEEP_TITLE);
+  assert.deepEqual(f.guides().map(t => t.id), [guide.id]);
+});
+
+test('a storage write failure blocks grouping until a durable intent exists, without allocating more guides', async () => {
+  const f = dropFixture();
+  f.tab();
+  const storage = f.api.storage.session;
+  const write = storage.set.bind(storage);
+  storage.set = async values => {
+    if (Object.values(values.shelfGuides || {}).some(owner => owner.grouping)) throw new Error('Quota');
+    await write(values);
+  };
+  await f.target.reconcile();
+  const [guide] = f.guides();
+  for (let i = 0; i < 2; i++) await f.controller().reconcile();
+  assert.equal(guide.groupId, -1);
+  assert.equal(f.groups.size, 0);
+  assert.equal(f.guides().length, 1);
+  storage.set = write;
+  await f.controller().reconcile();
+  assert.equal(f.groups.get(guide.groupId).title, KEEP_TITLE);
+});
+
+test('a native group appearing during allocation wins and only the unmodified owned loose guide is removed', async () => {
+  const f = dropFixture();
+  const tab = f.tab();
+  const create = f.api.tabs.create;
+  f.api.tabs.create = async props => {
+    const allocated = await create(props);
+    tab.groupId = f.group().id; // Native session restoration finished.
+    return allocated;
+  };
+  await f.target.reconcile();
+  assert.equal(f.guides()[0].groupId, -1);
+  await f.controller().reconcile();
+  assert.equal(f.guides().length, 0);
+  assert.equal(f.groups.get(tab.groupId).title, KEEP_TITLE);
+  assert.equal(f.tabs.size, 1);
+});
+
+test('closing the target is repaired only while its normal window is still open', async () => {
+  const f = dropFixture();
+  f.tab();
+  await f.target.reconcile();
+  await f.api.tabs.remove(f.guides()[0].id);
+  await f.target.reconcile();
+  assert.equal(f.guides().length, 1);
+  f.target.windowClosing(1);
+  await f.api.tabs.remove(f.guides()[0].id);
+  await f.target.reconcile();
+  assert.equal(f.guides().length, 0);
+  f.tabs.clear();
+  f.now += HOUR;
+  await f.target.reconcile();
+  assert.equal(f.tabs.size, 0);
+});
+
+test('startup recovery prefers the real restored Keep window over an earlier empty drop destination', async () => {
+  const f = dropFixture();
+  f.tab({url: 'https://example.test/first', groupId: f.group().id});
+  f.tab({url: 'https://example.test/missing', groupId: f.group().id});
+  await f.run({type: 'init'});
+  f.restart();
+  f.tab({windowId: 1, url: f.guideUrl, groupId: f.group().id});
+  f.tab({windowId: 2, url: 'https://example.test/first', groupId: f.group(KEEP_TITLE, {windowId: 2}).id});
+  await f.run({type: 'init'});
+  f.now += 60_001;
+  await f.run({type: 'sweep'});
+  assert.equal([...f.tabs.values()].find(t => t.url === 'https://example.test/missing').windowId, 2);
+});

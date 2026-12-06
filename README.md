@@ -6,7 +6,7 @@
 
 | 拡張機能 | できること | 配布 |
 | --- | --- | --- |
-| [Tab Shelf](docs/tab-shelf.md) | 普段のタブを既定で8時間後に閉じ、Keep グループにドラッグしたタブを次回起動時にも開く | [v1.1.0 の ZIP とチェックサム](https://github.com/hinoshiba-labs/chrome-extensions/releases/tag/tab-shelf-v1.1.0) |
+| [Tab Shelf](docs/tab-shelf.md) | タブを既定で8時間後に閉じる。最初から表示される Keep グループにドラッグしたページは、次回起動時にも開く | [v1.2.0 の ZIP とチェックサム](https://github.com/hinoshiba-labs/chrome-extensions/releases/tag/tab-shelf-v1.2.0) |
 
 ## インストール
 

@@ -1,0 +1,345 @@
+export const KEEP_TITLE = 'Tab Shelf · Keep';
+const HOUR = 3_600_000;
+const STARTUP_GRACE = 60_000;
+const encoder = new TextEncoder();
+
+function pageURL(tab) {
+  try {
+    const url = new URL(tab.pendingUrl || tab.url);
+    if (['https:', 'http:'].includes(url.protocol) && !url.username && !url.password) {
+      return url.href;
+    }
+  } catch {
+    // A new tab can briefly have no URL.
+  }
+  return null;
+}
+
+function isManaged(tab, groups) {
+  if (tab.incognito || tab.pinned || !pageURL(tab)) return false;
+  return tab.groupId === -1 || groups.get(tab.groupId)?.shared === false;
+}
+
+function canClose(tab) {
+  return !tab.active && !tab.highlighted && !tab.audible && !tab.pendingUrl &&
+    tab.status !== 'loading' && tab.autoDiscardable !== false;
+}
+
+function countBy(items, key) {
+  const counts = new Map();
+  for (const item of items) {
+    const value = item[key];
+    counts.set(value, (counts.get(value) || 0) + 1);
+  }
+  return counts;
+}
+
+async function fingerprint(salt, url) {
+  const bytes = await crypto.subtle.digest('SHA-256', encoder.encode(salt + '\n' + url));
+  return Array.from(new Uint8Array(bytes), byte => byte.toString(16).padStart(2, '0')).join('');
+}
+
+function validHours(value) {
+  return Number.isInteger(value) && value >= 1 && value <= 168;
+}
+
+function validRow(row) {
+  if (!row || !Number.isInteger(row.tabId)) return false;
+  if (row.url !== undefined) return typeof row.url === 'string' && pageURL({url: row.url}) === row.url;
+  return typeof row.digest === 'string' && /^[a-f0-9]{64}$/.test(row.digest) &&
+    Number.isSafeInteger(row.startedAt) && row.startedAt > 0;
+}
+
+export function createEngine(api, now = () => Date.now()) {
+  async function load() {
+    const [local, session] = await Promise.all([
+      api.storage.local.get('shelf'), api.storage.session.get('shelfSession')
+    ]);
+    let token = session.shelfSession;
+    if (!token) {
+      token = crypto.randomUUID();
+      await api.storage.session.set({shelfSession: token});
+    }
+    const state = local.shelf ?? {
+      version: 1, session: token, hours: 8, salt: crypto.randomUUID(),
+      recoverAt: 0, lastObserved: 0, restoreBefore: 0, live: [], previous: [], closed: []
+    };
+    if (state.version !== 1 || !validHours(state.hours) || typeof state.salt !== 'string' ||
+        !Number.isSafeInteger(state.recoverAt) ||
+        ![state.live, state.previous, state.closed].every(list => Array.isArray(list) && list.every(validRow))) {
+      throw new Error('Invalid local state');
+    }
+    // IDs, including window and group IDs, only identify objects within a Chrome session.
+    if (state.session !== token) {
+      state.restoreBefore = state.lastObserved <= now() ? state.lastObserved : 0;
+      state.previous = [...state.previous, ...state.live, ...state.closed];
+      for (const row of state.previous) {
+        row.tabId = -1;
+        delete row.restoringId;
+        delete row.createdGroup;
+      }
+      state.live = [];
+      state.closed = [];
+      state.session = token;
+      state.recoverAt = state.previous.length ? now() + STARTUP_GRACE : 0;
+    }
+    return state;
+  }
+
+  async function save(state) {
+    state.lastObserved = now();
+    await api.storage.local.set({shelf: state});
+  }
+
+  async function snapshot() {
+    const [tabs, groupList] = await Promise.all([
+      api.tabs.query({windowType: 'normal'}), api.tabGroups.query({})
+    ]);
+    const groups = new Map(groupList.map(group => [group.id, group]));
+    return {tabs: tabs.filter(tab => !tab.incognito), groups};
+  }
+
+  async function refresh(state) {
+    const [view, {shelfBirths = {}}] = await Promise.all([snapshot(), api.storage.session.get('shelfBirths')]);
+    const births = {};
+    const recorded = new Map(state.live.map(row => [row.tabId, row]));
+    const refreshed = await Promise.all(view.tabs.map(async tab => {
+      const old = recorded.get(tab.id);
+      recorded.delete(tab.id);
+      // The group may have been created between the two API queries.
+      if (tab.groupId !== -1 && !view.groups.has(tab.groupId)) return old;
+      if (!isManaged(tab, view.groups)) {
+        // A newly created tab often spends time on Chrome's new-tab page before its first visit.
+        // Only its ID and time are needed, and only during this browser session.
+        const initial = tab.pendingUrl || tab.url || '';
+        if (!tab.pinned && !view.groups.get(tab.groupId)?.shared &&
+            ['', 'about:blank', 'chrome://newtab/', 'chrome://new-tab-page/'].includes(initial)) {
+          births[tab.id] = old?.startedAt ?? shelfBirths[tab.id] ?? now();
+        }
+        return null;
+      }
+      const url = pageURL(tab);
+      if (view.groups.get(tab.groupId)?.title === KEEP_TITLE) {
+        // Chrome may already have restored some or all copies of this URL.
+        if (old?.url !== url) {
+          const index = state.previous.findIndex(row => row.url === url &&
+            (row.restoringId === undefined || row.restoringId === tab.id));
+          if (index !== -1) {
+            state.previous.splice(index, 1);
+          } else if (!old?.url) {
+            const closed = state.closed.findIndex(row => row.url === url);
+            if (closed !== -1) state.closed.splice(closed, 1);
+          }
+        }
+        return {tabId: tab.id, url};
+      }
+      const digest = await fingerprint(state.salt, url);
+      const startedAt = old?.digest ? old.startedAt : (shelfBirths[tab.id] ?? now());
+      // A navigation or a move out of Keep during startup is a known live tab.
+      const fresh = Boolean(state.recoverAt && (old?.fresh || old?.url || (old && old.digest !== digest)));
+      return fresh ? {tabId: tab.id, startedAt, digest, fresh} : {tabId: tab.id, startedAt, digest};
+    }));
+    // Removal events distinguish closing an individual tab from closing its whole window.
+    state.live = [...refreshed.filter(Boolean), ...recorded.values()];
+    if (JSON.stringify(shelfBirths) !== JSON.stringify(births)) await api.storage.session.set({shelfBirths: births});
+    return view;
+  }
+
+  async function nameNewGroup(groupId, groups) {
+    const group = await api.tabGroups.get(groupId);
+    if (group.shared !== false || (group.title && group.title !== KEEP_TITLE)) {
+      throw new Error('New group changed');
+    }
+    const named = await api.tabGroups.update(groupId, {title: KEEP_TITLE, color: 'green'});
+    groups.set(groupId, named ?? await api.tabGroups.get(groupId));
+  }
+
+  async function addToKeep(tab, groups, recordGroup) {
+    const group = [...groups.values()].find(group =>
+      group.windowId === tab.windowId && group.title === KEEP_TITLE && group.shared === false);
+    if (group) {
+      // A native group can be renamed or shared while the worker is processing other tabs.
+      const current = await api.tabGroups.get(group.id);
+      if (current.shared !== false || current.title !== KEEP_TITLE || current.windowId !== tab.windowId) {
+        throw new Error('Keep group changed');
+      }
+      if (tab.groupId !== group.id) await api.tabs.group({groupId: group.id, tabIds: [tab.id]});
+      return;
+    }
+    const groupId = await api.tabs.group({tabIds: [tab.id], createProperties: {windowId: tab.windowId}});
+    if (recordGroup) await recordGroup(groupId);
+    await nameNewGroup(groupId, groups);
+  }
+
+  async function restore(state, view) {
+    if (!state.recoverAt || now() < state.recoverAt || !view.tabs.length) return;
+    const previousCounts = countBy(state.previous.filter(row => row.digest), 'digest');
+    const previousTimes = new Map(state.previous.filter(row => row.digest).map(row => [row.digest, row.startedAt]));
+    const currentCounts = countBy(state.live.filter(row => row.digest), 'digest');
+    const byId = new Map(view.tabs.map(tab => [tab.id, tab]));
+    for (const row of state.live) {
+      // A digest alone cannot distinguish session restoration from opening the same URL today.
+      const lastAccessed = byId.get(row.tabId)?.lastAccessed;
+      const predatesRestart = lastAccessed > 0 && lastAccessed <= state.restoreBefore;
+      if (predatesRestart && !row.fresh && previousCounts.get(row.digest) === 1 && currentCounts.get(row.digest) === 1) {
+        row.startedAt = previousTimes.get(row.digest);
+      }
+      delete row.fresh;
+    }
+    state.previous = state.previous.filter(row => row.url);
+    await save(state);
+
+    const target = view.tabs.find(tab => view.groups.get(tab.groupId)?.title === KEEP_TITLE &&
+      !view.groups.get(tab.groupId).shared) || view.tabs[0];
+    for (const row of [...state.previous]) {
+      // Journal the created ID before grouping. A retry can finish an interrupted operation.
+      let tab;
+      if (row.restoringId === undefined) {
+        tab = await api.tabs.create({windowId: target.windowId, active: false, url: 'about:blank'});
+        row.restoringId = tab.id;
+        try {
+          await save(state);
+        } catch (error) {
+          // Undo only the empty background tab allocated by this operation.
+          const blank = await api.tabs.get(tab.id);
+          if (!blank.active && !blank.highlighted && blank.groupId === -1 &&
+              (blank.pendingUrl || blank.url) === 'about:blank') await api.tabs.remove(tab.id);
+          throw error;
+        }
+      } else if (view.tabs.some(item => item.id === row.restoringId)) {
+        tab = await api.tabs.get(row.restoringId);
+      }
+      if (tab && !tab.incognito && !tab.pinned) {
+        const address = tab.pendingUrl || tab.url;
+        if ((!address || address === 'about:blank') && tab.groupId === -1) {
+          await addToKeep(tab, view.groups, async groupId => {
+            row.createdGroup = groupId;
+            await save(state);
+          });
+        } else if (tab.groupId === row.createdGroup) {
+          const group = await api.tabGroups.get(tab.groupId);
+          if (group.shared === false && !group.title) await nameNewGroup(tab.groupId, view.groups);
+        }
+        // Navigate only after ID journaling and final verification of a private Keep destination.
+        // If the user moved or closed the tab during a retry, respect that change.
+        let current = await api.tabs.get(tab.id);
+        const group = current.groupId !== -1 && await api.tabGroups.get(current.groupId);
+        if (group && group.shared === false && group.title === KEEP_TITLE && !current.pinned && !current.incognito) {
+          const address = current.pendingUrl || current.url;
+          if (!address || address === 'about:blank') {
+            current = await api.tabs.update(tab.id, {url: row.url}) ?? await api.tabs.get(tab.id);
+          }
+          const url = pageURL(current);
+          if (url) {
+            state.live = state.live.filter(item => item.tabId !== tab.id);
+            state.live.push({tabId: tab.id, url});
+          }
+        }
+      }
+      state.previous.splice(state.previous.indexOf(row), 1);
+      await save(state);
+    }
+    state.recoverAt = 0;
+    state.restoreBefore = 0;
+  }
+
+  async function sweepExpired(state, view) {
+    if (state.recoverAt) return;
+    const cutoff = now() - state.hours * HOUR;
+    const visible = new Map(view.tabs.map(tab => [tab.id, tab]));
+    for (const row of state.live) {
+      if (!row.digest || row.startedAt > cutoff) continue;
+      const candidate = visible.get(row.tabId);
+      if (!candidate || !isManaged(candidate, view.groups) || !canClose(candidate)) continue;
+      // Group names, pinning, focus and navigation can change during a scan.
+      try {
+        if (candidate.groupId !== -1) {
+          const group = await api.tabGroups.get(candidate.groupId);
+          if (group.shared !== false || group.title === KEEP_TITLE) continue;
+        }
+        const tab = await api.tabs.get(row.tabId);
+        if (tab.windowId !== candidate.windowId || tab.groupId !== candidate.groupId ||
+            pageURL(tab) !== pageURL(candidate) || !isManaged(tab, view.groups) || !canClose(tab)) continue;
+        await api.tabs.remove(tab.id);
+      } catch {
+        // A tab may have closed, moved or been dragged. Recheck on the next alarm.
+      }
+    }
+  }
+
+  async function currentTab(view, tabId) {
+    if (tabId !== undefined) return view.tabs.find(tab => tab.id === tabId);
+    const [active] = await api.tabs.query({active: true, lastFocusedWindow: true, windowType: 'normal'});
+    return view.tabs.find(tab => tab.id === active?.id);
+  }
+
+  async function status(state, view, tabId) {
+    const tab = await currentTab(view, tabId);
+    const visible = new Set(view.tabs.map(tab => tab.id));
+    const rows = state.live.filter(row => visible.has(row.tabId));
+    const row = rows.find(row => row.tabId === tab?.id);
+    let current = tab ? 'protected' : 'unavailable';
+    if (row && isManaged(tab, view.groups)) current = row.url ? 'keep' : 'temporary';
+    return {
+      ok: true, hours: state.hours, current, canMove: current === 'keep' || current === 'temporary',
+      keepCount: rows.filter(row => row.url).length, temporaryCount: rows.filter(row => row.digest).length,
+      deadline: current === 'temporary' ? row.startedAt + state.hours * HOUR : null
+    };
+  }
+
+  async function run(action = {}) {
+    const state = await load();
+    const before = JSON.stringify(state);
+    if (action.type === 'removed') {
+      const row = state.live.find(row => row.tabId === action.tabId);
+      state.live = state.live.filter(row => row.tabId !== action.tabId);
+      if (action.windowClosing && row) state.closed.push({...row, closedAt: now()});
+      if (!action.windowClosing) state.previous = state.previous.filter(row => row.restoringId !== action.tabId);
+      await save(state);
+      return;
+    }
+    if (action.type === 'replaced') {
+      const row = state.live.find(row => row.tabId === action.removedId);
+      if (row) {
+        state.live = state.live.filter(item => item.tabId !== action.addedId);
+        row.tabId = action.addedId;
+      }
+      for (const pending of state.previous) {
+        if (pending.restoringId === action.removedId) pending.restoringId = action.addedId;
+      }
+    }
+    let view = await refresh(state);
+    if (view.tabs.length) {
+      // Ordinary closed-window records are only needed if Chrome is in the middle of quitting.
+      state.closed = state.closed.filter(row => row.url || now() - row.closedAt < 2 * STARTUP_GRACE);
+    }
+    if (action.type === 'setHours') {
+      if (!validHours(action.hours)) throw new Error('Invalid lifetime');
+      state.hours = action.hours;
+    }
+    if (action.type === 'setKeep') {
+      if (typeof action.keep !== 'boolean') throw new Error('Invalid mode');
+      const target = await currentTab(view, action.tabId);
+      const tab = target && await api.tabs.get(target.id);
+      if (tab && tab.groupId !== -1) view.groups.set(tab.groupId, await api.tabGroups.get(tab.groupId));
+      if (!tab || !tab.active || tab.windowId !== target.windowId || !isManaged(tab, view.groups)) throw new Error('Tab unavailable');
+      if (action.keep) {
+        await addToKeep(tab, view.groups);
+      } else if (view.groups.get(tab.groupId)?.title === KEEP_TITLE) {
+        await api.tabs.ungroup([tab.id]);
+      }
+      view = await refresh(state);
+    }
+    const recovering = state.recoverAt && now() >= state.recoverAt && view.tabs.length;
+    if (recovering) {
+      await restore(state, view);
+      view = await refresh(state);
+    }
+    // load() can initialize a new session even when the live snapshot is empty.
+    if (before !== JSON.stringify(state) || action.type === 'sweep' || action.type === 'init') await save(state);
+    if (action.type === 'sweep' || recovering) await sweepExpired(state, view);
+    if (['status', 'setKeep', 'setHours'].includes(action.type)) return status(state, view, action.tabId);
+  }
+
+  return {run};
+}

@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>設定 · Tab Shelf</title>
+  <link rel="icon" href="icons/icon-32.png">
+  <link rel="stylesheet" href="ui.css">
+  <script src="options.js" type="module"></script>
+</head>
+<body class="options">
+  <header class="brand-bar">
+    <div class="brand"><img src="icons/icon-48.png" width="32" height="32" alt="">Tab Shelf</div>
+  </header>
+  <main>
+    <h1>設定</h1>
+    <div class="settings-grid">
+      <form id="settings-form" class="settings-card">
+        <h2><label for="hours">一時タブの有効期限</label></h2>
+        <p>タブを開いてから、自動で閉じるまでの時間を選びます。</p>
+        <div class="value-field">
+          <input type="number" id="hours" min="1" max="168" step="1" required disabled
+              inputmode="numeric" aria-describedby="range duration-note">
+          <span aria-hidden="true">時間</span>
+        </div>
+        <p class="range" id="range">1〜168 時間（初期値 8 時間）</p>
+        <p class="duration-note" id="duration-note">変更は開いている一時タブにも適用されます。期限を短くすると、すでに期限を過ぎたタブが整理されます。</p>
+        <button type="submit" id="save" class="primary" disabled>変更を保存</button>
+        <p id="feedback" class="feedback" role="status"></p>
+      </form>
+      <section class="guide" aria-labelledby="guide-title">
+        <h2 id="guide-title">タブの分け方</h2>
+        <div class="guide-item">
+          <h3><span class="marker temporary"></span>一時タブ</h3>
+          <p>通常のタブとグループ内のタブは、タブごとに期限が始まります。表示中や音声再生中は、閉じるのを保留します。</p>
+        </div>
+        <div class="guide-item">
+          <h3><span class="marker kept"></span>保存タブ</h3>
+          <p>拡張機能の「保存グループに移す」で最初のグループを作成できます。その後は <b lang="en">Tab Shelf · Keep</b> にドラッグして追加できます。</p>
+          <p>保存したページは Chrome の再起動後も開きます。グループの外に戻した時点から、新しい期限が始まります。</p>
+        </div>
+      </section>
+    </div>
+  </main>
+</body>
+</html>

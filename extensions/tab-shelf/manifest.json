@@ -1,0 +1,36 @@
+{
+  "manifest_version": 3,
+  "name": "Tab Shelf",
+  "version": "1.0.0",
+  "description": "一時タブを期限で閉じ、残したいタブを Chrome の保存グループで管理します。",
+  "minimum_chrome_version": "137",
+  "incognito": "not_allowed",
+  "permissions": ["alarms", "storage", "tabGroups", "tabs"],
+  "background": {
+    "service_worker": "worker.js",
+    "type": "module"
+  },
+  "action": {
+    "default_title": "Tab Shelf を開く",
+    "default_popup": "popup.html",
+    "default_icon": {
+      "16": "icons/icon-16.png",
+      "32": "icons/icon-32.png",
+      "48": "icons/icon-48.png",
+      "128": "icons/icon-128.png"
+    }
+  },
+  "options_ui": {
+    "page": "options.html",
+    "open_in_tab": true
+  },
+  "icons": {
+    "16": "icons/icon-16.png",
+    "32": "icons/icon-32.png",
+    "48": "icons/icon-48.png",
+    "128": "icons/icon-128.png"
+  },
+  "content_security_policy": {
+    "extension_pages": "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+  }
+}

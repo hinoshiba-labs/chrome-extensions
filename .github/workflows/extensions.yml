@@ -1,0 +1,71 @@
+name: Check and release extensions
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ['*-v*']
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Test behavior and packaging
+        run: |
+          find extensions -name '*.js' -print0 | xargs -0 -n1 node --check
+          node --test tests/*.mjs
+          python3 -m unittest discover -s tests -p 'package*.py'
+      - name: Build packages
+        id: build
+        run: |
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            archive="$(python3 scripts/package.py --tag "$GITHUB_REF_NAME")"
+            printf 'archive=%s\n' "$archive" >> "$GITHUB_OUTPUT"
+          else
+            python3 scripts/package.py --all
+          fi
+      - name: Transfer release files
+        if: github.ref_type == 'tag'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: extension-release
+          path: |
+            ${{ steps.build.outputs.archive }}
+            ${{ steps.build.outputs.archive }}.sha256
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: check
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: extension-release
+          path: dist
+      - name: Publish verified assets
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha256sum --strict --check ./*.zip.sha256
+          instructions="https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/README.md#インストール"
+          printf 'Assets の拡張機能名付き ZIP をダウンロードし、展開したフォルダを Chrome に読み込んでください。同名の .sha256 ファイルで ZIP の SHA-256 を照合できます。「Source code」はリポジトリ全体のソースです。\n\n[インストールと更新手順](%s)\n' "$instructions" > "$RUNNER_TEMP/release-notes.md"
+          gh release create "$GITHUB_REF_NAME" ./*.zip ./*.zip.sha256 \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --title "$GITHUB_REF_NAME" \
+            --notes-file "$RUNNER_TEMP/release-notes.md" --generate-notes

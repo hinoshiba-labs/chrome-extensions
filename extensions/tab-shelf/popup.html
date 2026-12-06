@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Tab Shelf</title>
+  <link rel="stylesheet" href="ui.css">
+  <script src="popup.js" type="module"></script>
+</head>
+<body class="popup">
+  <header class="brand-bar">
+    <div class="brand"><img src="icons/icon-48.png" width="29" height="29" alt="">Tab Shelf</div>
+    <button type="button" class="text-button" id="settings">設定</button>
+  </header>
+  <main>
+    <section class="tab-card" id="card" data-mode="loading" aria-labelledby="mode-title">
+      <p class="caption">現在のタブ</p>
+      <h1 id="mode-title">確認中…</h1>
+      <p id="detail" class="mode-detail"></p>
+      <button type="button" class="primary" id="move" hidden></button>
+    </section>
+    <p class="feedback" id="feedback" role="status"></p>
+    <dl class="counts" aria-label="このプロファイルで管理中のタブ数">
+      <div><dt><span class="marker temporary"></span>一時タブ</dt><dd id="temporary-count">—</dd></div>
+      <div><dt><span class="marker kept"></span>保存タブ</dt><dd id="keep-count">—</dd></div>
+    </dl>
+    <p class="hint">タブバーの <b lang="en">Tab Shelf · Keep</b> にドラッグして保存。グループの外に出すと、そこから期限が始まります。</p>
+  </main>
+</body>
+</html>

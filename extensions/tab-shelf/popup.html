@@ -8,23 +8,16 @@
   <script src="popup.js" type="module"></script>
 </head>
 <body class="popup">
-  <header class="brand-bar">
-    <div class="brand"><img src="icons/icon-48.png" width="29" height="29" alt="">Tab Shelf</div>
-    <button type="button" class="text-button" id="settings">設定</button>
-  </header>
   <main>
-    <section class="tab-card" id="card" data-mode="loading" aria-labelledby="mode-title">
-      <p class="caption">現在のタブ</p>
-      <h1 id="mode-title">確認中…</h1>
-      <p id="detail" class="mode-detail"></p>
-      <button type="button" class="primary" id="move" hidden></button>
-    </section>
-    <p class="feedback" id="feedback" role="status"></p>
-    <dl class="counts" aria-label="このプロファイルで管理中のタブ数">
-      <div><dt><span class="marker temporary"></span>一時タブ</dt><dd id="temporary-count">—</dd></div>
-      <div><dt><span class="marker kept"></span>保存タブ</dt><dd id="keep-count">—</dd></div>
-    </dl>
-    <p class="hint">タブバーの <b lang="en">Tab Shelf · Keep</b> にドラッグして保存。グループの外に出すと、そこから期限が始まります。</p>
+    <h1><label for="hours">一時タブの有効期限</label></h1>
+    <div class="value-field">
+      <input id="hours" type="number" min="1" max="168" step="1" required disabled
+          inputmode="numeric" aria-describedby="range feedback">
+      <span aria-hidden="true">時間</span>
+    </div>
+    <p id="range">1〜168 時間・自動保存</p>
+    <p id="feedback" role="status"></p>
+    <a href="options.html" target="_blank" rel="noopener" id="details-link">タブの詳細を見る</a>
   </main>
 </body>
 </html>

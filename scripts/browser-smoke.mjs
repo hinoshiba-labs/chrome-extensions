@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -36,6 +36,8 @@ async function until(check, description, timeout = 15000) {
 function launch(extra = []) {
   const child = spawn(binary, [
     "--headless=new", "--remote-debugging-pipe", "--no-first-run",
+    "--enable-features=VerticalTabs", "--window-size=1200,850", "--force-renderer-accessibility",
+    "--use-mock-keychain", "--password-store=basic",
     "--no-default-browser-check", "--disable-sync", "--disable-background-networking",
     "--disable-extensions-except=" + extension, "--load-extension=" + extension,
     "--user-data-dir=" + profile, ...extra,
@@ -136,6 +138,68 @@ function message(page, request) {
   return page("chrome.runtime.sendMessage(" + JSON.stringify(request) + ")");
 }
 
+// Read Chrome's own window tree: an available feature flag does not establish which strip is visible.
+async function checkTabStrip(worker, vertical) {
+  const url = "chrome://accessibility/";
+  const tab = await worker("chrome.tabs.create({url:'chrome://accessibility/', active:true})");
+  try {
+    const page = await instance.context(await instance.target(item => item.url === url));
+    const button = "document.querySelector('button[id^=browser_][id$=showOrRefreshTree]')";
+    await until(() => page("Boolean(" + button + ")"), "Chrome native tree inspector");
+    await page(button + ".click()");
+    const tree = await until(() => page(`Array.from(document.querySelectorAll('pre'))
+      .find(entry => entry.textContent.includes('class_name=BrowserRootView'))?.textContent`), "native window tree");
+    const nodes = tree.split(/\bid=\d+ /);
+    for (const [name, expected] of [["Horizontal", !vertical], ["Vertical", vertical]]) {
+      const region = nodes.find(node => node.includes("class_name=" + name + "TabStripRegionView"));
+      assert.ok(region, "native " + name + " tab strip region");
+      assert.equal(!region.includes("INVISIBLE"), expected, name + " tab strip visibility");
+    }
+  } finally {
+    await worker("chrome.tabs.remove(" + tab.id + ")");
+  }
+}
+
+async function openPopup(worker) {
+  const url = await worker("chrome.runtime.getURL('popup.html')");
+  await worker("chrome.action.openPopup()");
+  const popup = await instance.context(await instance.target(item => item.url === url));
+  await until(() => popup("document.querySelector('#hours')?.disabled === false"), "toolbar popup");
+  assert.deepEqual(await popup("Array.from(document.querySelectorAll('input')).map(input => input.type)"), ["number"]);
+  assert.equal(await popup("!!document.querySelector('.counts, #card, #move')"), false);
+  return popup;
+}
+
+async function openDetails(worker, popup) {
+  const url = await worker("chrome.runtime.getURL('options.html')");
+  await popup("document.querySelector('#details-link').click()");
+  const details = await instance.context(await instance.target(item => item.url === url));
+  await until(() => details("!!document.querySelector('#tab-list')"), "diagnostics page");
+  return details;
+}
+
+async function diagnosticRow(details, id) {
+  const status = await message(details, { type: "details" });
+  assert.equal(status.ok, true);
+  return status.tabs.find(tab => tab.id === id);
+}
+
+async function toggleBackgroundTab(worker, details, id, keep) {
+  const row = `document.querySelector('.tab-row[data-tab-id="${id}"]')`;
+  const button = row + "?.querySelector('.toggle-keep')";
+  const expected = keep ? "保存グループに移す" : "一時タブに戻す";
+  await until(() => details(`${button}?.textContent === ${JSON.stringify(expected)}
+    && !${button}.hidden && ${button}.getAttribute('aria-disabled') !== 'true'`),
+    "available diagnostics action: " + expected);
+  assert.equal(await worker("chrome.tabs.get(" + id + ").then(t => t.active)"), false);
+  assert.ok(await details(row + ".querySelector('.tab-title').textContent.trim()"));
+  assert.match(await details(row + ".querySelector('.remaining').textContent"), keep ? /^残り / : /期限なし/);
+  await details(button + ".click()");
+  await until(async () => (await diagnosticRow(details, id))?.current === (keep ? "keep" : "temporary"),
+    "diagnostics change for inactive tab");
+  assert.equal(await worker("chrome.tabs.get(" + id + ").then(t => t.active)"), false);
+}
+
 async function createTab(worker, path, active = false) {
   const result = await worker("chrome.tabs.create(" + JSON.stringify({ url: origin + path, active }) + ")");
   await until(() => worker("chrome.tabs.get(" + result.id + ").then(t => t.status === 'complete')"), "test page");
@@ -157,73 +221,85 @@ async function matching(worker, path) {
 try {
   instance = launch();
   let worker = await connect();
-  const saved = await createTab(worker, "/keep", true);
-  const page = await openExtensionPage(worker, "popup.html");
-  assert.equal((await message(page, { type: "status" })).hours, 8);
-  await until(() => page("document.querySelector('#card').dataset.mode === 'temporary'"), "popup for current tab");
-  await page("document.querySelector('#move').click()");
-  await until(() => page("document.querySelector('#card').dataset.mode === 'keep'"), "popup move into Keep");
+  await checkTabStrip(worker, false);
+  const saved = await createTab(worker, "/keep");
+  const moved = await createTab(worker, "/moved", true);
+  const popup = await openPopup(worker);
+  assert.equal(await popup("document.querySelector('#hours').valueAsNumber"), 8);
+  await popup(`const hours = document.querySelector('#hours');
+    hours.value = '169';
+    hours.dispatchEvent(new Event('change', {bubbles:true}));`);
+  assert.equal(await popup("hours.checkValidity()"), false);
+  assert.equal((await message(popup, {type: "getHours"})).hours, 8);
+  await popup(`
+    hours.value = '1';
+    hours.dispatchEvent(new Event('input', {bubbles:true}));`);
+  await until(async () => (await message(popup, {type: "getHours"})).hours === 1, "automatic duration save");
+  const details = await openDetails(worker, popup);
+  await toggleBackgroundTab(worker, details, saved, true);
+  await toggleBackgroundTab(worker, details, saved, false);
+  assert.ok((await diagnosticRow(details, saved)).deadline >= Date.now() + 3_500_000);
+  await toggleBackgroundTab(worker, details, saved, true);
   const group = await worker("chrome.tabs.get(" + saved + ").then(t => t.groupId)");
   assert.equal(await worker("chrome.tabGroups.get(" + group + ").then(g => g.title)"), "Tab Shelf · Keep");
 
-  const moved = await createTab(worker, "/moved", true);
-  await worker("chrome.tabs.group(" + JSON.stringify({ groupId: group, tabIds: moved }) + ")");
-  const status = () => message(page, { type: "status", tabId: moved });
-  await until(async () => (await status()).current === "keep", "native move into Keep");
+  await worker("chrome.tabs.group(" + JSON.stringify({groupId: group, tabIds: moved}) + ")");
+  await until(async () => (await diagnosticRow(details, moved))?.current === "keep", "native move into Keep");
   await worker("chrome.tabs.ungroup(" + moved + ")");
-  await until(async () => (await status()).current === "temporary", "native move out of Keep");
-  const options = await openExtensionPage(worker, "options.html");
-  await until(() => options("document.querySelector('#hours').valueAsNumber === 8"), "default setting");
-  await options(`const hours = document.querySelector('#hours');
-    hours.value = '1';
-    hours.dispatchEvent(new Event('input', { bubbles: true }));
-    document.querySelector('#save').click();`);
-  await until(async () => (await status()).hours === 1, "changed setting");
-  assert.ok((await status()).deadline >= Date.now() + 3500000);
-
+  await until(async () => (await diagnosticRow(details, moved))?.current === "temporary", "native move out of Keep");
+  await worker("chrome.tabs.update(" + moved + ", {active:true})");
   await createTab(worker, "/expired");
   await advanceAndSweep(worker, 7200000);
   await until(async () => !(await matching(worker, "/expired")).length, "overdue background tab removal");
   assert.equal((await matching(worker, "/keep")).length, 1);
   assert.equal((await matching(worker, "/moved")).length, 1, "active tab survives");
   await worker("Date.now = testClock");
-  console.log("Passed: Keep, native ungroup, settings UI, expiry and active-tab protection.");
+  console.log("Passed: horizontal strip, toolbar popup, diagnostics actions, native groups and safe expiry.");
   // Leave only a blank window for Chrome to reopen. Keep must restore from the extension's own records.
   const windowId = await worker("chrome.tabs.get(" + saved + ").then(t => t.windowId)");
   await worker("chrome.windows.create({url:'about:blank',focused:false})");
   await worker("chrome.windows.remove(" + windowId + ")");
   assert.equal((await matching(worker, "/keep")).length, 0);
   const lastPage = await openExtensionPage(worker, "options.html");
-  assert.equal((await message(lastPage, { type: "status" })).keepCount, 0);
+  assert.equal((await message(lastPage, {type: "details"})).tabs.some(tab => tab.current === "keep"), false);
   await instance.close();
 
+  // Change only this closed, disposable Chrome profile, preserving the extension's storage.
+  const preferencesPath = join(profile, "Default", "Preferences");
+  const preferences = JSON.parse(await readFile(preferencesPath, "utf8"));
+  preferences.vertical_tabs = {...preferences.vertical_tabs, enabled: true};
+  await writeFile(preferencesPath, JSON.stringify(preferences));
   instance = launch(["about:blank"]);
   worker = await connect();
-  const secondPage = await openExtensionPage(worker, "popup.html");
-  assert.equal((await message(secondPage, { type: "status" })).hours, 1);
+  await checkTabStrip(worker, true);
+  const secondPopup = await openPopup(worker);
+  assert.equal(await secondPopup("document.querySelector('#hours').valueAsNumber"), 1);
+  const secondPage = await openDetails(worker, secondPopup);
   await advanceAndSweep(worker, 120000);
   const restored = await until(async () => {
     const tabs = await matching(worker, "/keep");
     return tabs.length === 1 && tabs[0].groupId >= 0 && tabs[0];
   }, "cold restoration into Keep", 140000);
   assert.equal(await worker("chrome.tabGroups.get(" + restored.groupId + ").then(g => g.title)"), "Tab Shelf · Keep");
-  console.log("Passed: Keep restored after cold launch.");
+  await toggleBackgroundTab(worker, secondPage, restored.id, false);
+  await toggleBackgroundTab(worker, secondPage, restored.id, true);
+  console.log("Passed: vertical strip, retained settings, restored Keep and inactive tab controls.");
   await worker("Date.now = testClock");
   // Record a real open tab with a simulated creation time before the last quit.
   await worker("globalThis.testClock = Date.now; Date.now = () => testClock() - 7200000");
   const stale = await createTab(worker, "/expired-on-restart", true);
-  const beforeQuit = await message(secondPage, { type: "status", tabId: stale });
+  const beforeQuit = await diagnosticRow(secondPage, stale);
   assert.ok(beforeQuit.deadline > 0 && beforeQuit.deadline < Date.now());
   await worker("Date.now = testClock");
   await createTab(worker, "/foreground", true);
-  assert.equal((await message(secondPage, { type: "status", tabId: stale })).current, "temporary");
+  assert.equal((await diagnosticRow(secondPage, stale)).current, "temporary");
   await instance.close();
 
   instance = launch(["--restore-last-session"]);
   worker = await connect();
   await until(async () => (await matching(worker, "/expired-on-restart")).length === 1, "Chrome session restore");
   const resumed = await openExtensionPage(worker, "options.html");
-  assert.equal((await message(resumed, { type: "status" })).hours, 1);
+  assert.equal((await message(resumed, { type: "details" })).hours, 1);
   await advanceAndSweep(worker, 120000);
   await until(async () => !(await matching(worker, "/expired-on-restart")).length,
     "overdue tab cleanup after session restore", 150000);

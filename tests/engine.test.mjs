@@ -18,7 +18,7 @@ function fixture() {
   let nextTab = 1;
   let nextGroup = 1;
   f.tab = (attrs = {}) => {
-    const tab = {id: nextTab++, windowId: 1, url: 'https://example.test/', groupId: -1,
+    const tab = {id: nextTab++, index: f.tabs.size, windowId: 1, url: 'https://example.test/', groupId: -1,
       lastAccessed: f.now, active: false, highlighted: false, status: 'complete', ...attrs};
     f.tabs.set(tab.id, tab);
     return tab;
@@ -53,6 +53,11 @@ function fixture() {
     }
   };
   f.run = createEngine(f.api, () => f.now).run;
+  f.detail = async tab => (await f.run({type: 'details'})).tabs.find(row => row.id === tab.id);
+  f.move = async (tab, keep) => {
+    const {identity} = await f.detail(tab);
+    return f.run({type: 'setKeep', tabId: tab.id, keep, identity});
+  };
   f.state = () => f.api.storage.local.values.shelf;
   f.close = async (tab, windowClosing = false) => {
     f.tabs.delete(tab.id);
@@ -90,11 +95,10 @@ test('ordinary lifetimes start on creation and continue through navigation and g
 test('moving tabs in either direction updates native membership and restarts the ordinary lifetime', async () => {
   const f = fixture();
   const tab = f.tab({active: true, groupId: f.group('Work').id});
-  const first = await f.run({type: 'status', tabId: tab.id});
+  const first = await f.detail(tab);
   assert.equal(first.deadline, f.now + 8 * HOUR);
-  const kept = await f.run({type: 'setKeep', keep: true, tabId: tab.id});
-  assert.equal(kept.current, 'keep');
-  assert.equal(kept.keepCount, 1);
+  await f.move(tab, true);
+  assert.equal((await f.detail(tab)).current, 'keep');
   assert.equal(f.groups.get(tab.groupId).title, KEEP_TITLE);
   f.now += 10 * HOUR;
   tab.active = false;
@@ -105,8 +109,9 @@ test('moving tabs in either direction updates native membership and restarts the
   assert.equal(f.state().live[0].startedAt, f.now);
   assert.doesNotMatch(JSON.stringify(f.state()), /example\.test/);
   tab.active = true;
-  await f.run({type: 'setKeep', keep: true, tabId: tab.id});
-  const returned = await f.run({type: 'setKeep', keep: false, tabId: tab.id});
+  await f.move(tab, true);
+  await f.move(tab, false);
+  const returned = await f.detail(tab);
   assert.equal(tab.groupId, -1);
   assert.equal(returned.deadline, f.now + 8 * HOUR);
 });
@@ -121,7 +126,9 @@ test('pinned, private, shared, special and non-normal tabs are excluded, and act
   for (const attrs of [{active: true}, {audible: true}, {highlighted: true}, {status: 'loading'},
     {autoDiscardable: false}, {pendingUrl: 'https://example.test/pending'}]) deferred.push(f.tab(attrs));
   const result = await f.run({type: 'setHours', hours: 1});
-  assert.equal(result.temporaryCount, 6);
+  assert.deepEqual(result, {ok: true, hours: 1});
+  const {tabs} = await f.run({type: 'details'});
+  assert.equal(tabs.filter(tab => tab.current === 'temporary').length, 6);
   f.now += HOUR;
   await f.run({type: 'sweep'});
   assert.deepEqual(f.removed, []);
@@ -279,7 +286,7 @@ test('a target group becoming shared is rejected before assignment', async () =>
   const group = f.group();
   const tab = f.tab({active: true});
   f.api.tabGroups.get = async () => ({...group, shared: true});
-  await assert.rejects(f.run({type: 'setKeep', keep: true, tabId: tab.id}));
+  await assert.rejects(f.move(tab, true));
   assert.equal(tab.groupId, -1);
 });
 
@@ -306,3 +313,139 @@ test('invalid settings and failed durable writes cannot trigger expiry', async (
   await assert.rejects(f.run({type: 'sweep'}));
   assert.deepEqual(f.removed, []);
 });
+
+test('details describe every normal tab in strip order without persisting titles or exposing URL fields', async () => {
+  const f = fixture();
+  const future = f.tab({windowId: 7, title: '明日の資料', groupId: f.group().id});
+  const reading = f.tab({title: 'Private article', url: 'https://example.test/temporary?private', index: 2});
+  const audible = f.tab({title: '<img src=invalid>', audible: true, index: 0});
+  const special = f.tab({title: 'Settings', url: 'chrome://settings/', index: 1});
+  f.tab({title: 'Private window', incognito: true});
+  f.tab({title: 'Separate popup', popup: true});
+  await f.run({type: 'init'});
+  const before = JSON.stringify(f.api.storage.local.values);
+  const {tabs, hours} = await f.run({type: 'details'});
+  assert.equal(hours, 8);
+  assert.deepEqual(tabs.map(row => row.id), [audible.id, special.id, reading.id, future.id]);
+  assert.deepEqual(tabs.map(row => row.holdReason), ['音声を再生中', '対象外のアドレス', null, null]);
+  assert.deepEqual(tabs.map(row => row.canMove), [true, false, true, true]);
+  assert.deepEqual(tabs.map(row => row.deadline), [f.now + 8 * HOUR, null, f.now + 8 * HOUR, null]);
+  assert.equal(tabs[0].title, '<img src=invalid>');
+  assert.equal(tabs[3].groupTitle, KEEP_TITLE);
+  assert.equal(tabs[1].identity, null);
+  assert.doesNotMatch(JSON.stringify(tabs), /example\.test|chrome:\/\/|Private window|Separate popup/);
+  assert.equal(JSON.stringify(f.api.storage.local.values), before);
+  assert.doesNotMatch(JSON.stringify([f.api.storage.local.values, f.api.storage.session.values]), /Private article|<img|temporary\?private/);
+});
+
+test('details actions target an inactive tab and reject navigation, cross-window moves and stale mode', async () => {
+  const f = fixture();
+  const active = f.tab({active: true});
+  const target = f.tab({windowId: 4});
+  const original = await f.detail(target);
+  target.url += 'changed';
+  await assert.rejects(f.run({type: 'setKeep', tabId: target.id, keep: true, identity: original.identity}));
+  const moved = await f.detail(target);
+  target.windowId = 5;
+  await assert.rejects(f.run({type: 'setKeep', tabId: target.id, keep: true, identity: moved.identity}));
+  const ready = await f.detail(target);
+  await f.run({type: 'setKeep', tabId: target.id, keep: true, identity: ready.identity});
+  await assert.rejects(f.run({type: 'setKeep', tabId: target.id, keep: false, identity: ready.identity}));
+  assert.equal(f.groups.get(target.groupId).title, KEEP_TITLE);
+  assert.equal(f.groups.get(target.groupId).windowId, 5);
+  assert.equal(active.groupId, -1);
+  await f.move(target, false);
+  assert.equal(target.groupId, -1);
+  assert.equal(target.active, false);
+});
+
+test('the hours-only RPC needs no tab queries and retains existing deadlines and Keep data', async () => {
+  const f = fixture();
+  const normal = f.tab();
+  const keep = f.tab({groupId: f.group().id});
+  await f.run({type: 'init'});
+  const before = clone(f.state().live);
+  const query = f.api.tabs.query;
+  f.api.tabs.query = () => { throw new Error('Settings should not look up tabs'); };
+  assert.deepEqual(await f.run({type: 'getHours'}), {ok: true, hours: 8});
+  assert.deepEqual(await f.run({type: 'setHours', hours: 3}), {ok: true, hours: 3});
+  assert.deepEqual(f.state().live, before);
+  f.api.tabs.query = query;
+  assert.equal((await f.detail(normal)).deadline, f.now + 3 * HOUR);
+  assert.equal((await f.detail(keep)).current, 'keep');
+});
+
+function listeners() {
+  const registered = [];
+  return {
+    addListener(listener) { registered.push(listener); },
+    emit(...args) { return registered.map(listener => listener(...args)); }
+  };
+}
+
+for (const supportsNativeTabMenu of [true, false]) {
+  test(`worker scopes RPCs and handles right-click on the clicked tab (native tab support: ${supportsNativeTabMenu})`, async t => {
+    const f = fixture();
+    const api = f.api;
+    const extensionURL = path => 'chrome-extension://test/' + path;
+    api.runtime = {id: 'test', getURL: extensionURL, onMessage: listeners(), onStartup: listeners(), onInstalled: listeners()};
+    api.alarms = {onAlarm: listeners(), get: async () => ({}), create: async () => {}};
+    api.storage.local.setAccessLevel = async () => {};
+    const menus = new Map();
+    api.contextMenus = {
+      ContextType: supportsNativeTabMenu ? {TAB: 'tab'} : {},
+      onClicked: listeners(), removeAll: async () => menus.clear(),
+      create(properties, callback) { menus.set(properties.id, clone(properties)); callback(); }
+    };
+    for (const name of ['Created', 'Attached', 'Updated', 'Removed', 'Replaced']) api.tabs['on' + name] = listeners();
+    for (const name of ['Created', 'Updated', 'Removed']) api.tabGroups['on' + name] = listeners();
+    globalThis.chrome = api;
+    t.after(() => { delete globalThis.chrome; });
+    const active = f.tab({active: true});
+    const clicked = f.tab();
+    const shared = f.tab({groupId: f.group('Shared', {shared: true}).id});
+    const rpc = (message, path = 'options.html', flags = {}) => new Promise(resolve => {
+      const sender = {id: 'test', url: extensionURL(path), frameId: 0, ...flags};
+      const [accepted] = api.runtime.onMessage.emit(message, sender, resolve);
+      if (!accepted) resolve('denied');
+    });
+    await import(`../extensions/tab-shelf/worker.js?nativeTab=${supportsNativeTabMenu}`);
+    api.runtime.onInstalled.emit({reason: 'update'});
+    assert.deepEqual(await rpc({type: 'getHours'}, 'popup.html'), {ok: true, hours: 8});
+    assert.deepEqual([...menus.values()].map(menu => menu.title), ['保存グループに移す', '一時タブに戻す']);
+    for (const menu of menus.values()) {
+      assert.deepEqual(menu.contexts, supportsNativeTabMenu ? ['page', 'action', 'tab'] : ['page', 'action']);
+      assert.deepEqual(menu.documentUrlPatterns, ['http://*/*', 'https://*/*']);
+    }
+    assert.equal(await rpc({type: 'details'}, 'popup.html'), 'denied');
+    assert.equal(await rpc({type: 'setHours', hours: 1}), 'denied');
+    assert.equal(await rpc({type: 'details'}, 'options.html', {frameId: 1}), 'denied');
+    assert.equal(await rpc({type: 'details'}, 'options.html', {id: 'other'}), 'denied');
+    assert.equal(await rpc({type: 'details'}, 'options.html', {tab: {incognito: true}}), 'denied');
+    assert.equal(await rpc({type: 'menuKeep', keep: true, tabId: clicked.id}), 'denied');
+    const menuClick = (menuItemId, tab, pageUrl = tab.url) => api.contextMenus.onClicked.emit({menuItemId, pageUrl}, clone(tab));
+    const commits = f.tab({url: 'about:blank', pendingUrl: 'https://example.test/loading-same'});
+    const redirects = f.tab({url: 'https://example.test/before', pendingUrl: 'https://example.test/loading-other'});
+    menuClick('tab-shelf-keep', commits);
+    menuClick('tab-shelf-keep', redirects);
+    commits.url = commits.pendingUrl;
+    delete commits.pendingUrl;
+    redirects.url = 'https://example.test/a-different-page';
+    delete redirects.pendingUrl;
+    const afterNavigation = await rpc({type: 'details'});
+    assert.equal(afterNavigation.tabs.find(row => row.id === commits.id).current, 'keep');
+    assert.equal(afterNavigation.tabs.find(row => row.id === redirects.id).current, 'temporary');
+    menuClick('tab-shelf-keep', clicked);
+    const after = await rpc({type: 'details'});
+    assert.equal(after.tabs.find(row => row.id === clicked.id).current, 'keep');
+    assert.equal(active.groupId, -1);
+    menuClick('tab-shelf-release', clicked, 'https://example.test/stale');
+    assert.equal((await rpc({type: 'details'})).tabs.find(row => row.id === clicked.id).current, 'keep');
+    menuClick('tab-shelf-release', clicked);
+    menuClick('tab-shelf-keep', shared);
+    const final = await rpc({type: 'details'});
+    assert.equal(final.tabs.find(row => row.id === clicked.id).current, 'temporary');
+    assert.equal(final.tabs.find(row => row.id === shared.id).current, 'protected');
+    assert.equal(f.groups.get(shared.groupId).shared, true);
+  });
+}

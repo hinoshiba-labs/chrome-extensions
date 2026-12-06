@@ -15,14 +15,27 @@ function pageURL(tab) {
   return null;
 }
 
-function isManaged(tab, groups) {
-  if (tab.incognito || tab.pinned || !pageURL(tab)) return false;
-  return tab.groupId === -1 || groups.get(tab.groupId)?.shared === false;
+function exclusion(tab, groups) {
+  if (tab.incognito) return 'シークレット';
+  if (tab.pinned) return '固定タブ';
+  if (!pageURL(tab)) return '対象外のアドレス';
+  if (tab.groupId === -1) return null;
+  const group = groups.get(tab.groupId);
+  if (group?.shared === true) return '共有グループ';
+  return group?.shared === false ? null : 'グループを確認中';
 }
 
-function canClose(tab) {
-  return !tab.active && !tab.highlighted && !tab.audible && !tab.pendingUrl &&
-    tab.status !== 'loading' && tab.autoDiscardable !== false;
+function isManaged(tab, groups) {
+  return exclusion(tab, groups) === null;
+}
+
+function closureHold(tab) {
+  if (tab.active) return '表示中';
+  if (tab.highlighted) return '選択中';
+  if (tab.audible) return '音声を再生中';
+  if (tab.pendingUrl || tab.status === 'loading') return '読み込み中';
+  if (tab.autoDiscardable === false) return 'Chrome の自動破棄対象外';
+  return null;
 }
 
 function countBy(items, key) {
@@ -263,7 +276,7 @@ export function createEngine(api, now = () => Date.now()) {
     for (const row of state.live) {
       if (!row.digest || row.startedAt > cutoff) continue;
       const candidate = visible.get(row.tabId);
-      if (!candidate || !isManaged(candidate, view.groups) || !canClose(candidate)) continue;
+      if (!candidate || !isManaged(candidate, view.groups) || closureHold(candidate)) continue;
       // Group names, pinning, focus and navigation can change during a scan.
       try {
         if (candidate.groupId !== -1) {
@@ -272,7 +285,7 @@ export function createEngine(api, now = () => Date.now()) {
         }
         const tab = await api.tabs.get(row.tabId);
         if (tab.windowId !== candidate.windowId || tab.groupId !== candidate.groupId ||
-            pageURL(tab) !== pageURL(candidate) || !isManaged(tab, view.groups) || !canClose(tab)) continue;
+            pageURL(tab) !== pageURL(candidate) || !isManaged(tab, view.groups) || closureHold(tab)) continue;
         await api.tabs.remove(tab.id);
       } catch {
         // A tab may have closed, moved or been dragged. Recheck on the next alarm.
@@ -280,28 +293,73 @@ export function createEngine(api, now = () => Date.now()) {
     }
   }
 
-  async function currentTab(view, tabId) {
-    if (tabId !== undefined) return view.tabs.find(tab => tab.id === tabId);
-    const [active] = await api.tabs.query({active: true, lastFocusedWindow: true, windowType: 'normal'});
-    return view.tabs.find(tab => tab.id === active?.id);
+  function tabIdentity(state, tab, mode) {
+    // This transient fingerprint binds an action to the exact snapshot shown in the details page.
+    return fingerprint(state.session, JSON.stringify([tab.id, tab.windowId, tab.groupId, mode, pageURL(tab)]));
   }
 
-  async function status(state, view, tabId) {
-    const tab = await currentTab(view, tabId);
-    const visible = new Set(view.tabs.map(tab => tab.id));
-    const rows = state.live.filter(row => visible.has(row.tabId));
-    const row = rows.find(row => row.tabId === tab?.id);
-    let current = tab ? 'protected' : 'unavailable';
-    if (row && isManaged(tab, view.groups)) current = row.url ? 'keep' : 'temporary';
-    return {
-      ok: true, hours: state.hours, current, canMove: current === 'keep' || current === 'temporary',
-      keepCount: rows.filter(row => row.url).length, temporaryCount: rows.filter(row => row.digest).length,
-      deadline: current === 'temporary' ? row.startedAt + state.hours * HOUR : null
-    };
+  async function details(state, view) {
+    const records = new Map(state.live.map(row => [row.tabId, row]));
+    const tabs = await Promise.all(view.tabs.map(async tab => {
+      const record = records.get(tab.id);
+      const excluded = exclusion(tab, view.groups);
+      const canMove = !excluded && Boolean(record);
+      let current = 'protected';
+      let holdReason = excluded || '状態を確認中';
+      if (canMove) {
+        current = record.url ? 'keep' : 'temporary';
+        holdReason = current === 'keep' ? null : (state.recoverAt ? '起動時の照合中' : closureHold(tab));
+      }
+      return {
+        id: tab.id, windowId: tab.windowId, index: tab.index, title: tab.title || 'タイトルなし',
+        groupTitle: view.groups.get(tab.groupId)?.title || '', current, canMove, holdReason,
+        deadline: current === 'temporary' ? record.startedAt + state.hours * HOUR : null,
+        identity: canMove ? await tabIdentity(state, tab, current) : null
+      };
+    }));
+    tabs.sort((left, right) => left.windowId - right.windowId || left.index - right.index);
+    return {ok: true, hours: state.hours, tabs};
+  }
+
+  async function setKeep(state, view, action) {
+    if (typeof action.keep !== 'boolean' || !Number.isSafeInteger(action.tabId)) throw new Error('Invalid action');
+    const snapshot = view.tabs.find(item => item.id === action.tabId);
+    if (!snapshot) {
+      if (action.type === 'menuKeep') return;
+      throw new Error('Tab unavailable');
+    }
+    const tab = await api.tabs.get(snapshot.id);
+    if (!tab || tab.windowId !== snapshot.windowId || tab.groupId !== snapshot.groupId ||
+        pageURL(tab) !== pageURL(snapshot)) throw new Error('Tab changed');
+    if (tab.groupId !== -1) view.groups.set(tab.groupId, await api.tabGroups.get(tab.groupId));
+    if (!isManaged(tab, view.groups)) {
+      // Some native tab-strip menus are visible even on protected tabs.
+      if (action.type === 'menuKeep') return;
+      throw new Error('Tab unavailable');
+    }
+    const kept = view.groups.get(tab.groupId)?.title === KEEP_TITLE;
+    if (action.type === 'menuKeep') {
+      // The browser supplies the tab that was right-clicked, even for an inactive tab.
+      if (action.windowId !== tab.windowId || action.groupId !== tab.groupId ||
+          pageURL({url: action.clickedUrl}) !== pageURL(tab)) return;
+    } else if (action.identity !== await tabIdentity(state, tab, kept ? 'keep' : 'temporary')) {
+      throw new Error('Tab changed since details were displayed');
+    }
+    if (action.keep === kept) return;
+    if (action.keep) await addToKeep(tab, view.groups);
+    else await api.tabs.ungroup([tab.id]);
   }
 
   async function run(action = {}) {
     const state = await load();
+    if (action.type === 'getHours' || action.type === 'setHours') {
+      if (action.type === 'setHours') {
+        if (!validHours(action.hours)) throw new Error('Invalid lifetime');
+        state.hours = action.hours;
+        await save(state);
+      }
+      return {ok: true, hours: state.hours};
+    }
     const before = JSON.stringify(state);
     if (action.type === 'removed') {
       const row = state.live.find(row => row.tabId === action.tabId);
@@ -326,21 +384,8 @@ export function createEngine(api, now = () => Date.now()) {
       // Ordinary closed-window records are only needed if Chrome is in the middle of quitting.
       state.closed = state.closed.filter(row => row.url || now() - row.closedAt < 2 * STARTUP_GRACE);
     }
-    if (action.type === 'setHours') {
-      if (!validHours(action.hours)) throw new Error('Invalid lifetime');
-      state.hours = action.hours;
-    }
-    if (action.type === 'setKeep') {
-      if (typeof action.keep !== 'boolean') throw new Error('Invalid mode');
-      const target = await currentTab(view, action.tabId);
-      const tab = target && await api.tabs.get(target.id);
-      if (tab && tab.groupId !== -1) view.groups.set(tab.groupId, await api.tabGroups.get(tab.groupId));
-      if (!tab || !tab.active || tab.windowId !== target.windowId || !isManaged(tab, view.groups)) throw new Error('Tab unavailable');
-      if (action.keep) {
-        await addToKeep(tab, view.groups);
-      } else if (view.groups.get(tab.groupId)?.title === KEEP_TITLE) {
-        await api.tabs.ungroup([tab.id]);
-      }
+    if (action.type === 'setKeep' || action.type === 'menuKeep') {
+      await setKeep(state, view, action);
       view = await refresh(state);
     }
     const recovering = state.recoverAt && now() >= state.recoverAt && view.tabs.length;
@@ -351,7 +396,11 @@ export function createEngine(api, now = () => Date.now()) {
     // load() can initialize a new session even when the live snapshot is empty.
     if (before !== JSON.stringify(state) || action.type === 'sweep' || action.type === 'init') await save(state);
     if (action.type === 'sweep' || recovering) await sweepExpired(state, view);
-    if (['status', 'setKeep', 'setHours'].includes(action.type)) return status(state, view, action.tabId);
+    if (action.type === 'details') {
+      if (recovering) view = await refresh(state);
+      return details(state, view);
+    }
+    if (action.type === 'setKeep' || action.type === 'menuKeep') return {ok: true};
   }
 
   return {run};

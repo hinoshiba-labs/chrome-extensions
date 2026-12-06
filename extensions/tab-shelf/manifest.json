@@ -1,11 +1,11 @@
 {
   "manifest_version": 3,
   "name": "Tab Shelf",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "一時タブを期限で閉じ、残したいタブを Chrome の保存グループで管理します。",
   "minimum_chrome_version": "137",
   "incognito": "not_allowed",
-  "permissions": ["alarms", "storage", "tabGroups", "tabs"],
+  "permissions": ["alarms", "contextMenus", "storage", "tabGroups", "tabs"],
   "background": {
     "service_worker": "worker.js",
     "type": "module"

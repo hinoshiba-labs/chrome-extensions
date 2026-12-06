@@ -142,6 +142,14 @@ async function createTab(worker, path, active = false) {
   return result.id;
 }
 
+// Advance only the isolated worker's clock, then deliver its real Chrome alarm.
+async function advanceAndSweep(worker, milliseconds) {
+  await worker("globalThis.testClock ??= Date.now; Date.now = () => testClock() + " + milliseconds);
+  const alarm = await worker("chrome.alarms.getAll().then(a => a[0]?.name)");
+  assert.ok(alarm, "extension scheduled its alarm");
+  await worker("chrome.alarms.create(" + JSON.stringify(alarm) + ", {when:testClock() + 200, periodInMinutes:1})");
+}
+
 async function matching(worker, path) {
   return worker("chrome.tabs.query({}).then(ts => ts.filter(t => t.url === " + JSON.stringify(origin + path) + "))");
 }
@@ -173,30 +181,34 @@ try {
   await until(async () => (await status()).hours === 1, "changed setting");
   assert.ok((await status()).deadline >= Date.now() + 3500000);
 
-  // Advance only the isolated extension worker's clock. Deliver a real Chrome alarm.
   await createTab(worker, "/expired");
-  await worker("globalThis.testClock = Date.now; Date.now = () => testClock() + 7200000");
-  const alarmName = await worker("chrome.alarms.getAll().then(a => a[0]?.name)");
-  assert.ok(alarmName);
-  await worker("chrome.alarms.create(" + JSON.stringify(alarmName) + ", {when:testClock() + 200})");
+  await advanceAndSweep(worker, 7200000);
   await until(async () => !(await matching(worker, "/expired")).length, "overdue background tab removal");
   assert.equal((await matching(worker, "/keep")).length, 1);
   assert.equal((await matching(worker, "/moved")).length, 1, "active tab survives");
   await worker("Date.now = testClock");
   console.log("Passed: Keep, native ungroup, settings UI, expiry and active-tab protection.");
+  // Leave only a blank window for Chrome to reopen. Keep must restore from the extension's own records.
+  const windowId = await worker("chrome.tabs.get(" + saved + ").then(t => t.windowId)");
+  await worker("chrome.windows.create({url:'about:blank',focused:false})");
+  await worker("chrome.windows.remove(" + windowId + ")");
+  assert.equal((await matching(worker, "/keep")).length, 0);
+  const lastPage = await openExtensionPage(worker, "options.html");
+  assert.equal((await message(lastPage, { type: "status" })).keepCount, 0);
   await instance.close();
 
-  // Cold launch with Chrome's default new-tab startup (session restore disabled).
-  instance = launch();
+  instance = launch(["about:blank"]);
   worker = await connect();
+  const secondPage = await openExtensionPage(worker, "popup.html");
+  assert.equal((await message(secondPage, { type: "status" })).hours, 1);
+  await advanceAndSweep(worker, 120000);
   const restored = await until(async () => {
     const tabs = await matching(worker, "/keep");
     return tabs.length === 1 && tabs[0].groupId >= 0 && tabs[0];
   }, "cold restoration into Keep", 140000);
   assert.equal(await worker("chrome.tabGroups.get(" + restored.groupId + ").then(g => g.title)"), "Tab Shelf · Keep");
   console.log("Passed: Keep restored after cold launch.");
-  const secondPage = await openExtensionPage(worker, "popup.html");
-  assert.equal((await message(secondPage, { type: "status" })).hours, 1);
+  await worker("Date.now = testClock");
   // Record a real open tab with a simulated creation time before the last quit.
   await worker("globalThis.testClock = Date.now; Date.now = () => testClock() - 7200000");
   const stale = await createTab(worker, "/expired-on-restart", true);
@@ -210,7 +222,9 @@ try {
   instance = launch(["--restore-last-session"]);
   worker = await connect();
   await until(async () => (await matching(worker, "/expired-on-restart")).length === 1, "Chrome session restore");
-  // Allow Chrome's session loader and the extension's grace period to settle.
+  const resumed = await openExtensionPage(worker, "options.html");
+  assert.equal((await message(resumed, { type: "status" })).hours, 1);
+  await advanceAndSweep(worker, 120000);
   await until(async () => !(await matching(worker, "/expired-on-restart")).length,
     "overdue tab cleanup after session restore", 150000);
   const copies = await matching(worker, "/keep");

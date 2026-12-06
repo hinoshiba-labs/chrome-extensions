@@ -167,7 +167,16 @@ export function createEngine(api, now = () => Date.now()) {
       return;
     }
     const groupId = await api.tabs.group({tabIds: [tab.id], createProperties: {windowId: tab.windowId}});
-    if (recordGroup) await recordGroup(groupId);
+    if (recordGroup) {
+      try {
+        await recordGroup(groupId);
+      } catch (error) {
+        // The blank tab ID is already durable. A named native group permits a retry
+        // using that ID even if storage could not record the intermediate group ID.
+        await nameNewGroup(groupId, groups);
+        throw error;
+      }
+    }
     await nameNewGroup(groupId, groups);
   }
 
@@ -234,6 +243,10 @@ export function createEngine(api, now = () => Date.now()) {
             state.live = state.live.filter(item => item.tabId !== tab.id);
             state.live.push({tabId: tab.id, url});
           }
+        } else if ((current.pendingUrl || current.url) === 'about:blank') {
+          // Both naming and journaling can fail, or the user can move the placeholder.
+          // Preserve the unopened page for next startup without repeatedly allocating tabs.
+          state.closed.push({tabId: -1, url: row.url, closedAt: now()});
         }
       }
       state.previous.splice(state.previous.indexOf(row), 1);

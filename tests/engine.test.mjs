@@ -246,6 +246,34 @@ test('if recording a new restoration fails, its saved URL has never opened and r
   assert.equal(f.groups.get(copies[0].groupId).title, KEEP_TITLE);
 });
 
+test('a failed group journal write resumes from the durable blank tab without losing the URL', async () => {
+  const f = fixture();
+  const kept = f.tab({groupId: f.group().id});
+  await f.run({type: 'init'});
+  f.restart();
+  f.tab({url: 'chrome://newtab/'});
+  await f.run({type: 'init'});
+  f.now += 60_000;
+  const storage = f.api.storage.local;
+  const write = storage.set;
+  storage.set = async values => {
+    if (values.shelf.previous.some(row => row.createdGroup !== undefined)) throw new Error('Quota');
+    await write.call(storage, values);
+  };
+  await assert.rejects(f.run({type: 'sweep'}));
+  const pending = f.state().previous[0];
+  const blank = f.tabs.get(pending.restoringId);
+  assert.equal(pending.url, kept.url);
+  assert.equal(blank.url, 'about:blank');
+  assert.equal(f.groups.get(blank.groupId).title, KEEP_TITLE);
+  storage.set = write;
+  f.run = createEngine(f.api, () => f.now).run;
+  await f.run({type: 'init'});
+  assert.equal(blank.url, kept.url);
+  assert.equal(f.tabs.size, 2);
+  assert.equal(f.state().previous.length, 0);
+});
+
 test('a target group becoming shared is rejected before assignment', async () => {
   const f = fixture();
   const group = f.group();
